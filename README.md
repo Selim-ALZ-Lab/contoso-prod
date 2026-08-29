@@ -46,3 +46,41 @@ terraform apply -var-file ./examples/full-multi-region/hub-and-spoke-vnet.tfvars
 terraform init
 terraform apply -var-file ./examples/full-multi-region/virtual-wan.tfvars
 ```
+
+## Troubleshooting
+
+### `terraform init` fails with `403 ... AuthorizationFailure` on the state storage account
+
+Symptom, seen in the `CI / Validate Terraform Plan` and `CD / Plan with Terraform` jobs during the
+`Terraform Init` step:
+
+```text
+Error: Failed to get existing workspaces: listing blobs: executing request: unexpected status 403
+(403 This request is not authorized to perform this operation.)
+with AuthorizationFailure: This request is not authorized to perform this operation.
+```
+
+This error is raised by the Azure Storage data plane before any Terraform configuration in this
+repository is evaluated, so it cannot be fixed by changing the Terraform code or the `tfvars` files.
+The workflows authenticate to the backend with OIDC and Microsoft Entra ID
+(`ARM_USE_OIDC` and `ARM_USE_AZUREAD` are set to `true` by the reusable workflows in the
+`contoso-prod-templates` repository), and the failure means that the request to the state storage
+account (`BACKEND_AZURE_STORAGE_ACCOUNT_NAME`) was rejected. Check the following, in this order:
+
+1. **Storage account networking (most common cause).** The `AuthorizationFailure` error code is
+   returned when the account firewall blocks the caller. GitHub-hosted runners use ephemeral public
+   IP addresses, so an IP allow list will stop working as soon as the runner IP changes. In the
+   state storage account, under **Networking**, either enable public network access from all
+   networks, or keep the firewall and run the workflows on a self-hosted runner / Azure DevOps
+   agent that is on an allowed virtual network or IP range.
+2. **Data plane role assignment.** The federated identity used by the workflows
+   (`AZURE_CLIENT_ID` in the `contoso-prod-plan` and `contoso-prod-apply` environments) needs
+   `Storage Blob Data Owner` (or `Storage Blob Data Contributor`) on the state storage account or
+   container. `Contributor` on the resource group alone is not sufficient when
+   `ARM_USE_AZUREAD` is enabled. A missing role assignment is reported as
+   `AuthorizationPermissionMismatch` rather than `AuthorizationFailure`.
+3. **Environment variables.** Confirm that `BACKEND_AZURE_RESOURCE_GROUP_NAME`,
+   `BACKEND_AZURE_STORAGE_ACCOUNT_NAME`, `BACKEND_AZURE_STORAGE_ACCOUNT_CONTAINER_NAME`,
+   `AZURE_CLIENT_ID`, `AZURE_SUBSCRIPTION_ID` and `AZURE_TENANT_ID` still point at the correct
+   state storage account and identity, and that the federated credential subject matches the
+   repository, branch and environment used by the workflow.
